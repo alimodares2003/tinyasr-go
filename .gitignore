@@ -1,0 +1,5 @@
+.tinyasr/
+/tinyasr-go
+/tinyasr-ws
+.idea/
+.DS_Store

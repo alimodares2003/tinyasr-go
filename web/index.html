@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TinyASR · Live transcript</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Live transcript</h1>
+      <time id="timer">00:00</time>
+    </header>
+    <article>
+      <label class="language">
+        Spoken language
+        <select id="language">
+          {{range .Languages}}
+          <option value="{{.}}" {{if eq . $.Default}}selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </label>
+      <div id="words" dir="auto"></div>
+      <canvas id="wave" width="1440" height="156" aria-hidden="true"></canvas>
+      <footer>
+        <div id="state" role="status">Ready to record</div>
+        <button id="toggle">
+          <svg width="18" height="20" viewBox="0 0 18 20" fill="none" stroke="currentColor"
+               stroke-width="1.8" aria-hidden="true">
+            <rect x="6" y="1" width="6" height="11" rx="3"/>
+            <path d="M2 9a7 7 0 0 0 14 0M9 16v4"/>
+          </svg>
+          <span>Start recording</span>
+        </button>
+      </footer>
+    </article>
+    <small>TinyASR runs on the Go server. Audio is never saved.</small>
+  </main>
+</body>
+</html>
