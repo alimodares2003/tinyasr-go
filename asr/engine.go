@@ -2,18 +2,16 @@
 package asr
 
 import (
-	"context"
+	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/api"
 )
 
 const errorBufferSize = 512
@@ -34,15 +32,17 @@ type Config struct {
 	ModelPath string
 	// DefaultLanguage is used when NewSession receives an empty language.
 	DefaultLanguage string
+	// BeamWidth controls the search for corrections. Zero uses the backend default.
+	BeamWidth int
 }
 
 // Engine shares model weights and a scratch buffer across independent sessions.
 // An Engine is safe for concurrent use. Inference calls on it run serially.
 type Engine struct {
-	mu          sync.Mutex
-	runtime     wazero.Runtime
-	module      api.Module
-	scratch     uint64
+	mu sync.Mutex
+	backend
+	beam        int
+	sessions    map[*Session]struct{}
 	defaultLang string
 	languages   map[string]string
 	models      map[string]*model
@@ -51,13 +51,19 @@ type Engine struct {
 }
 
 type model struct {
-	handle uint64
+	handle modelHandle
 	users  int
 }
 
-// Open indexes installed languages and starts a local WebAssembly runtime.
+// Open indexes installed languages and prepares the local recognizer.
 // Model weights are loaded on first use. Call Close when done.
 func Open(cfg Config) (*Engine, error) {
+	if cfg.BeamWidth == 0 {
+		cfg.BeamWidth = DefaultBeamWidth
+	}
+	if cfg.BeamWidth < 1 || cfg.BeamWidth > 8 {
+		return nil, errors.New("beam width must be between 1 and 8")
+	}
 	if cfg.AssetsDir == "" {
 		cfg.AssetsDir = ".tinyasr"
 	}
@@ -91,7 +97,8 @@ func Open(cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedLanguage, lang)
 	}
 	e := &Engine{
-		runtime:     wazero.NewRuntime(context.Background()),
+		beam:        cfg.BeamWidth,
+		sessions:    make(map[*Session]struct{}),
 		languages:   languages,
 		defaultLang: selected,
 		models:      make(map[string]*model),
@@ -112,7 +119,15 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closed = true
-	return e.runtime.Close(context.Background())
+	for session := range e.sessions {
+		e.freeSession(session.id)
+	}
+	clear(e.sessions)
+	for _, m := range e.models {
+		e.freeModel(m.handle)
+	}
+	clear(e.models)
+	return e.closeBackend()
 }
 
 // Languages returns the installed language and script codes in sorted order.
@@ -120,22 +135,6 @@ func (e *Engine) Languages() []string { return slices.Sorted(maps.Keys(e.languag
 
 // DefaultLanguage returns the code used when the caller omits a language.
 func (e *Engine) DefaultLanguage() string { return e.defaultLang }
-
-func (e *Engine) init(wasm string) error {
-	module, err := instantiate(e.runtime, wasm)
-	if err != nil {
-		return err
-	}
-	e.module = module
-	e.scratch, err = e.call("alloc", MaxFrameBytes)
-	if err != nil {
-		return err
-	}
-	if e.scratch == 0 {
-		return errors.New("cannot allocate audio buffer")
-	}
-	return nil
-}
 
 // Keep the most recent model warm. A model in use by another socket
 // stays loaded until its last session closes.
@@ -146,9 +145,7 @@ func (e *Engine) acquire(path string) (*model, error) {
 	}
 	for file, m := range e.models {
 		if m.users == 0 {
-			if _, err := e.call("free", m.handle); err != nil {
-				return nil, err
-			}
+			e.freeModel(m.handle)
 			delete(e.models, file)
 		}
 	}
@@ -165,29 +162,21 @@ func (e *Engine) release(path string) {
 	m := e.models[path]
 	m.users--
 	if m.users == 0 && len(e.models) > 1 {
-		e.call("free", m.handle)
+		e.freeModel(m.handle)
 		delete(e.models, path)
 	}
 }
 
-func (e *Engine) loadModel(path string) (uint64, error) {
-	weights, size, err := e.upload(path)
+func decompress(path string) ([]byte, error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	defer e.call("dealloc", weights, size)
-	vad, vadSize, err := e.upload(e.vadPath)
+	defer file.Close()
+	z, err := gzip.NewReader(file)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	defer e.call("dealloc", vad, vadSize)
-	model, err := e.call("load", weights, size, vad, vadSize, e.scratch, errorBufferSize)
-	if err != nil {
-		return 0, err
-	}
-	if model == 0 {
-		msg, _ := e.readString(e.scratch)
-		return 0, fmt.Errorf("loading model: %s", msg)
-	}
-	return model, nil
+	defer z.Close()
+	return io.ReadAll(z)
 }

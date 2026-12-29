@@ -22,7 +22,7 @@ var ErrInvalidPCM = errors.New("expected up to one second of mono 16 kHz Float32
 // Session owns the recognition state for one recording.
 type Session struct {
 	engine   *Engine
-	id       uint64
+	id       sessionHandle
 	path     string
 	finished bool
 }
@@ -41,26 +41,18 @@ func (e *Engine) NewSession(lang string) (*Session, error) {
 	if e.closed {
 		return nil, ErrClosed
 	}
-	// Reserve the start of scratch for the error message. TinyASR copies
-	// the language during session creation, before PCM reuses this buffer.
-	code := e.scratch + errorBufferSize
-	if len(lang) >= MaxFrameBytes-errorBufferSize || !e.module.Memory().WriteString(uint32(code), lang+"\x00") {
-		return nil, ErrUnsupportedLanguage
-	}
 	m, err := e.acquire(path)
 	if err != nil {
 		return nil, err
 	}
-	id, err := e.call("session_new", m.handle, code, 0, 1, 0, e.scratch, errorBufferSize)
-	if err != nil || id == 0 {
-		if err == nil {
-			msg, _ := e.readString(e.scratch)
-			err = fmt.Errorf("creating session: %s", msg)
-		}
+	id, err := e.startSession(m.handle, lang)
+	if err != nil {
 		e.release(path)
 		return nil, err
 	}
-	return &Session{engine: e, id: id, path: path}, nil
+	session := &Session{engine: e, id: id, path: path}
+	e.sessions[session] = struct{}{}
+	return session, nil
 }
 
 // Close releases the session. Call Finish first to receive pending words.
@@ -68,10 +60,10 @@ func (s *Session) Close() {
 	e := s.engine
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if s.id != 0 && !e.closed {
-		e.call("session_free", s.id)
+	if _, ok := e.sessions[s]; ok {
+		e.freeSession(s.id)
 		e.release(s.path)
-		s.id = 0
+		delete(e.sessions, s)
 	}
 }
 
@@ -97,13 +89,10 @@ func (s *Session) PushPCM(data []byte) ([]Event, error) {
 	e := s.engine
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || s.id == 0 || s.finished {
+	if _, ok := e.sessions[s]; !ok || s.finished {
 		return nil, ErrClosed
 	}
-	if !e.module.Memory().Write(uint32(e.scratch), data) {
-		return nil, errors.New("cannot copy audio to TinyASR")
-	}
-	return e.events("session_push", s.id, e.scratch, uint64(len(data)/4))
+	return decodeEvents(e.push(s.id, data))
 }
 
 func validPCM(data []byte) bool {
@@ -125,21 +114,19 @@ func (s *Session) Finish() ([]Event, error) {
 	e := s.engine
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || s.id == 0 || s.finished {
+	if _, ok := e.sessions[s]; !ok || s.finished {
 		return nil, ErrClosed
 	}
 	s.finished = true
-	return e.events("session_finish", s.id)
+	return decodeEvents(e.finish(s.id))
 }
 
-func (e *Engine) events(name string, args ...uint64) ([]Event, error) {
-	ptr, err := e.call(name, args...)
+func decodeEvents(data string, err error) ([]Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := e.readString(ptr)
-	if err != nil {
-		return nil, err
+	if data == "[]" {
+		return nil, nil
 	}
 	var events []Event
 	if err := json.Unmarshal([]byte(data), &events); err != nil {

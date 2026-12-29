@@ -21,6 +21,12 @@ The optional `lang` query parameter takes a [model language code](languages.md).
 
 Read while sending. Waiting until the end of the recording to read responses can block the server.
 
+## Live text and latency
+
+The [backend and beam width](../README.md#faster-live-transcription) are server settings. Clients use the same messages for either build. The server preloads the default model at startup. When another model needs to load, the browser queues up to two seconds of microphone audio locally and sends it in order after `ready`. If that buffer fills, the browser ends the attempt and asks you to retry.
+
+Keep committed text and the current draft separate. Update only the draft when a partial arrives. A commit appends final words and clears that draft. After sending `stop`, keep the connection open until `done` so the final correction reaches the screen.
+
 ## Audio format
 
 Use one channel of little-endian IEEE 754 Float32 samples at 16,000 Hz. Every value must be finite and in `[-1, 1]`. A message must contain between 1 and 16,000 complete samples. The browser sends 640 samples (2,560 bytes) every 40 ms and flushes any remainder before `stop`. WAV headers, WebM containers and encoded Opus frames are invalid input.

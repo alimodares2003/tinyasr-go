@@ -50,13 +50,22 @@ func run() error {
 	assetsDir := flag.String("assets", ".tinyasr", "directory installed by setup.sh")
 	path := flag.String("model", "", "restrict recognition to a single .tzf.gz file")
 	lang := flag.String("lang", "en", "default spoken language")
+	beam := flag.Int("beam", asr.DefaultBeamWidth, "correction search width (1–8)")
 	flag.Parse()
 
-	engine, err := asr.Open(asr.Config{AssetsDir: *assetsDir, ModelPath: *path, DefaultLanguage: *lang})
+	engine, err := asr.Open(asr.Config{AssetsDir: *assetsDir, ModelPath: *path, DefaultLanguage: *lang, BeamWidth: *beam})
 	if err != nil {
 		return err
 	}
 	defer engine.Close()
+
+	// Pay the default model's cold start cost before accepting microphone audio.
+	warm, err := engine.NewSession("")
+	if err != nil {
+		return err
+	}
+	warm.Close()
+
 	app := server{engine: engine}
 	httpServer := http.Server{Addr: *addr, Handler: app.routes(), ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("TinyASR (%s) at http://%s", engine.DefaultLanguage(), *addr)

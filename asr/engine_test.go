@@ -31,11 +31,7 @@ func TestLanguageSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer session.Close()
-		ptr, err := e.call("session_lang", session.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := e.readString(ptr)
+		got, err := e.sessionLanguage(session.id)
 		if err != nil || got != want {
 			t.Fatalf("request %q got %q, want %q (%v)", lang, got, want, err)
 		}
@@ -153,16 +149,12 @@ func TestAllModels(t *testing.T) {
 					t.Fatalf("%s: %v", code, err)
 				}
 				if i == 0 {
-					count, err := e.call("lang_count", e.models[s.path].handle)
+					count, err := e.modelLanguageCount(e.models[s.path].handle)
 					if err != nil || count != uint64(len(codes)) {
 						t.Fatalf("catalog contains %d codes, engine reported %d: %v", len(codes), count, err)
 					}
 				}
-				ptr, err := e.call("session_lang", s.id)
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := e.readString(ptr)
+				actual, err := e.sessionLanguage(s.id)
 				if err != nil || actual != code {
 					t.Fatalf("language %q got %q: %v", code, actual, err)
 				}
@@ -175,5 +167,13 @@ func TestAllModels(t *testing.T) {
 				s.Close()
 			}
 		})
+	}
+}
+
+func TestInvalidBeamWidth(t *testing.T) {
+	for _, width := range []int{-1, 9} {
+		if _, err := Open(Config{BeamWidth: width}); err == nil || err.Error() != "beam width must be between 1 and 8" {
+			t.Fatalf("unexpected result for beam width %d: %v", width, err)
+		}
 	}
 }

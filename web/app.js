@@ -80,16 +80,19 @@ function updateTimer(samples) {
     .join(':')
 }
 
-function appendWords(text, list) {
+function wordText(list, hasPrefix) {
+  let text = ''
   for (const word of list) {
-    if (text && !word.join) text += ' '
+    if ((hasPrefix || text) && !word.join) text += ' '
     text += word.text
   }
   return text
 }
 
 class Recording {
-  committed = ''
+  committed = document.createTextNode('')
+  draft = document.createElement('span')
+  pending = []
   samples = 0
 
   async start() {
@@ -111,6 +114,8 @@ class Recording {
       this.node.onprocessorerror = () => this.finish('Audio capture failed. Try again.')
       this.node.port.onmessage = event => this.sendAudio(event.data)
       this.connect()
+      // Keep the first syllables while the server loads a cold model.
+      this.source.connect(this.node).connect(this.context.destination)
     } catch (error) {
       this.finish(error.name === 'NotAllowedError'
         ? 'Allow microphone access and try again.'
@@ -119,7 +124,7 @@ class Recording {
   }
 
   connect() {
-    status.textContent = 'Connecting…'
+    status.textContent = 'Starting recognition…'
     const url = new URL('/ws', location.href)
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('lang', language.value)
@@ -134,20 +139,21 @@ class Recording {
     if (message.error) return this.finish(message.error)
     if (message.type === 'ready') return this.listen()
     if (message.type === 'done') {
-      words.textContent = this.committed
-      return this.finish(this.committed ? 'Transcript complete' : 'No speech detected. Try again.')
+      this.draft.remove()
+      return this.finish(this.committed.length ? 'Transcript complete' : 'No speech detected. Try again.')
     }
 
     for (const event of message) {
       if (event.type === 'commit') {
-        this.committed = appendWords(this.committed, event.words)
-        words.textContent = this.committed
+        this.committed.appendData(wordText(event.words, this.committed.length))
+        this.draft.textContent = ''
       } else if (event.type === 'partial') {
-        const draft = document.createElement('span')
-        const text = appendWords(this.committed, [...event.open, ...event.tail])
-        draft.textContent = text.slice(this.committed.length)
-        words.replaceChildren(this.committed, draft)
+        this.draft.textContent = wordText([...event.open, ...event.tail], this.committed.length)
       }
+    }
+    // Leave finalized text in place while the model revises its draft.
+    if (!words.hasChildNodes() && (this.committed.length || this.draft.textContent)) {
+      words.append(this.committed, this.draft)
     }
     words.scrollTop = words.scrollHeight
   }
@@ -164,11 +170,21 @@ class Recording {
     button.classList.add('recording')
     button.disabled = false
     this.stream.getAudioTracks()[0].onended = () => this.stop()
-    this.source.connect(this.node).connect(this.context.destination)
+    const pending = this.pending
+    this.pending = null
+    for (const frame of pending) this.sendAudio(frame)
   }
 
   sendAudio(data) {
-    if (recording !== this || this.socket.readyState !== WebSocket.OPEN) return
+    if (recording !== this) return
+    if (this.pending) {
+      if ((this.pending.length + 1) * data.byteLength > maxBufferedBytes) {
+        return this.finish('Recognition took too long to start. Try again.')
+      }
+      this.pending.push(data)
+      return
+    }
+    if (this.socket.readyState !== WebSocket.OPEN) return
     // The worklet sends null after flushing its last partial frame.
     if (data === null) {
       this.socket.send('stop')
